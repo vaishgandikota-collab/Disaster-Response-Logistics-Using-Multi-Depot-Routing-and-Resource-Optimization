@@ -1,0 +1,209 @@
+import random
+import math
+import numpy as np
+import networkx as nx
+from flask import Flask, render_template
+import plotly.graph_objects as go
+
+app = Flask(__name__)
+
+# -------------------- DATA --------------------
+DEPOTS = {
+    "D0": (2, 8),
+    "D1": (8, 8)
+}
+
+DEMAND_NODES = {
+    "N0": (1, 2, 3),
+    "N1": (2, 3, 4),
+    "N2": (3, 1, 2),
+    "N3": (4, 2, 5),
+    "N4": (5, 3, 3),
+    "N5": (6, 2, 4),
+    "N6": (7, 1, 3),
+    "N7": (8, 3, 5),
+    "N8": (3, 5, 2),
+    "N9": (6, 5, 4)
+}
+
+VEHICLE_CAPACITY = 15
+
+# -------------------- UTILITIES --------------------
+def euclidean(a, b):
+    return math.sqrt((a[0]-b[0])**2 + (a[1]-b[1])**2)
+
+# -------------------- GRAPH & MST --------------------
+def build_graph():
+    G = nx.Graph()
+    for d, loc in DEPOTS.items():
+        G.add_node(d, pos=loc, type="depot")
+    for n, (x, y, _) in DEMAND_NODES.items():
+        G.add_node(n, pos=(x, y), type="demand")
+
+    nodes = list(G.nodes)
+    for i in range(len(nodes)):
+        for j in range(i+1, len(nodes)):
+            p1 = G.nodes[nodes[i]]["pos"]
+            p2 = G.nodes[nodes[j]]["pos"]
+            G.add_edge(nodes[i], nodes[j], weight=euclidean(p1, p2))
+    return G
+
+def compute_mst(G):
+    return nx.minimum_spanning_tree(G)
+
+# -------------------- KNAPSACK (DP) --------------------
+def knapsack_selection(nodes, capacity):
+    values = [DEMAND_NODES[n][2] for n in nodes]
+    dp = [[0]*(capacity+1) for _ in range(len(nodes)+1)]
+
+    for i in range(1, len(nodes)+1):
+        for w in range(capacity+1):
+            if values[i-1] <= w:
+                dp[i][w] = max(dp[i-1][w],
+                               dp[i-1][w-values[i-1]] + values[i-1])
+            else:
+                dp[i][w] = dp[i-1][w]
+
+    selected = []
+    w = capacity
+    for i in range(len(nodes), 0, -1):
+        if dp[i][w] != dp[i-1][w]:
+            selected.append(nodes[i-1])
+            w -= values[i-1]
+
+    return selected
+
+# -------------------- CLARKE-WRIGHT --------------------
+def clarke_wright(depot, nodes):
+    routes = {n: [depot, n, depot] for n in nodes}
+    savings = []
+
+    for i in nodes:
+        for j in nodes:
+            if i != j:
+                s = (euclidean(DEPOTS[depot], DEMAND_NODES[i][:2]) +
+                     euclidean(DEPOTS[depot], DEMAND_NODES[j][:2]) -
+                     euclidean(DEMAND_NODES[i][:2], DEMAND_NODES[j][:2]))
+                savings.append((s, i, j))
+
+    savings.sort(reverse=True)
+
+    load = {n: DEMAND_NODES[n][2] for n in nodes}
+
+    for s, i, j in savings:
+        if i in routes and j in routes:
+            if routes[i] != routes[j]:
+                combined = load[i] + load[j]
+                if combined <= VEHICLE_CAPACITY:
+                    routes[i] = routes[i][:-1] + routes[j][1:]
+                    load[i] = combined
+                    del routes[j]
+
+    return list(routes.values())
+
+# -------------------- SIMULATION --------------------
+def simulate_routes(routes):
+    results = {}
+    for idx, route in enumerate(routes):
+        nominal = 0
+        for i in range(len(route)-1):
+            a = route[i]
+            b = route[i+1]
+            pos_a = DEPOTS[a] if a in DEPOTS else DEMAND_NODES[a][:2]
+            pos_b = DEPOTS[b] if b in DEPOTS else DEMAND_NODES[b][:2]
+            nominal += euclidean(pos_a, pos_b)
+
+        simulated = np.mean([
+            nominal * (1 + random.uniform(0, 0.3))
+            for _ in range(100)
+        ])
+        results[f"Route {idx+1}"] = (round(nominal,2), round(simulated,2))
+    return results
+
+# -------------------- PLOTLY --------------------
+def create_plot(G, mst, routes):
+    fig = go.Figure()
+
+    for u, v in mst.edges():
+        x = [G.nodes[u]['pos'][0], G.nodes[v]['pos'][0]]
+        y = [G.nodes[u]['pos'][1], G.nodes[v]['pos'][1]]
+        fig.add_trace(go.Scatter(x=x, y=y, mode="lines",
+                                 line=dict(color="black", width=1)))
+
+    for r in routes:
+        x, y = [], []
+        for n in r:
+            pos = DEPOTS[n] if n in DEPOTS else DEMAND_NODES[n][:2]
+            x.append(pos[0])
+            y.append(pos[1])
+        fig.add_trace(go.Scatter(x=x, y=y, mode="lines+markers", line=dict(width=4)))
+
+    for d, pos in DEPOTS.items():
+        fig.add_trace(go.Scatter(x=[pos[0]], y=[pos[1]],
+                                 mode="markers+text",
+                                 text=[d], marker=dict(size=14, color="red")))
+
+    for n, (x,y,dem) in DEMAND_NODES.items():
+        fig.add_trace(go.Scatter(x=[x], y=[y],
+                                 mode="markers+text",
+                                 text=[f"{n}({dem})"],
+                                 marker=dict(size=10, color="blue")))
+
+    fig.update_layout(title="Disaster Response Logistics Network")
+    return fig.to_html(full_html=False)
+
+# -------------------- FLASK --------------------
+@app.route("/")
+def index():
+    G = build_graph()
+    mst = compute_mst(G)
+
+    demand_nodes = list(DEMAND_NODES.keys())
+    selected = knapsack_selection(demand_nodes, VEHICLE_CAPACITY)
+
+    all_routes = []
+    for depot in DEPOTS:
+        routes = clarke_wright(depot, selected)
+        all_routes.extend(routes)
+
+    simulation = simulate_routes(all_routes)
+    plot = create_plot(G, mst, all_routes)
+
+    return render_template("index.html",
+                           plot=plot,
+                           selected=selected,
+                           simulation=simulation)
+
+if __name__ == "__main__":
+    app.run(debug=True)
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Disaster Response Logistics</title>
+    <style>
+        body { font-family: Arial; background:#f4f6f8; }
+        .card { background:white; padding:20px; margin:20px; border-radius:10px; }
+    </style>
+</head>
+<body>
+
+<div class="card">
+    <h2>Selected Demand Nodes</h2>
+    <p>{{ selected }}</p>
+</div>
+
+<div class="card">
+    <h2>Route Simulation (Nominal vs Stochastic)</h2>
+    {% for r, t in simulation.items() %}
+        <p>{{ r }} → Nominal: {{ t[0] }} | Simulated: {{ t[1] }}</p>
+    {% endfor %}
+</div>
+
+<div class="card">
+    {{ plot|safe }}
+</div>
+
+</body>
+</html>
+pip install -r requirements.txt
+python app.py
